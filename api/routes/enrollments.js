@@ -1,93 +1,136 @@
-// routes/enrollments.js
-const router   = require("express").Router()
-const mongoose = require("mongoose")
-const db       = () => mongoose.connection.db
+const express = require('express')
+const router = express.Router()
+const Enrollment = require('../models/Enrollment')
+const User = require('../models/User')
+const Course = require('../models/Course')
+const Lesson = require('../models/Lesson')
 
-// POST /api/enrollments — Phase 4: enroll a user (6 steps)
-router.post("/", async (req, res) => {
+// ── POST /api/enrollments ─────────────────────────────────
+// Business Logic: 6-step enrollment with full validation
+router.post('/', async (req, res) => {
   try {
-    const userOid   = new mongoose.Types.ObjectId(req.body.userId)
-    const courseOid = new mongoose.Types.ObjectId(req.body.courseId)
+    const { userId, courseId } = req.body
 
-    // step 1: user exists?
-    const user = await db().collection("users").findOne({ _id: userOid })
-    if (!user) return res.status(404).json({ error: "user not found" })
+    // Step 1 — check the user exists
+    const user = await User.findById(userId)
+    if (!user) return res.status(404).json({ error: 'User not found' })
 
-    // step 2: course exists and is published?
-    const course = await db().collection("courses").findOne({ _id: courseOid })
-    if (!course)             return res.status(404).json({ error: "course not found" })
-    if (!course.isPublished) return res.status(400).json({ error: "course not published" })
+    // Step 2 — check the course exists and is published
+    const course = await Course.findById(courseId)
+    if (!course) return res.status(404).json({ error: 'Course not found' })
+    if (!course.isPublished) return res.status(400).json({ error: 'Course is not published yet' })
 
-    // step 3: already enrolled?
-    const exists = await db().collection("enrollments").findOne({ userId: userOid, courseId: courseOid })
-    if (exists) return res.status(409).json({ error: "already enrolled" })
+    // Step 3 — check the user is not already enrolled
+    const existing = await Enrollment.findOne({ userId, courseId })
+    if (existing) return res.status(400).json({ error: 'User is already enrolled in this course' })
 
-    // step 4: create enrollment
-    const result = await db().collection("enrollments").insertOne({
-      userId: userOid, courseId: courseOid, status: "active",
-      progress: { completedLessons: [], percentage: 0, lastAccessedAt: new Date() },
-      payment: { amount: course.price, method: course.price === 0 ? "free" : "card", paidAt: new Date() },
-      enrolledAt: new Date(), completedAt: null
+    // Step 4 — create the enrollment
+    const enrollment = await Enrollment.create({
+      userId,
+      courseId,
+      status: 'active',
+      progress: { completedLessons: [], percentage: 0 }
     })
 
-    // step 5: increment course counter
-    await db().collection("courses").updateOne({ _id: courseOid }, { $inc: { enrollmentCount: 1 } })
+    // Step 5 — increment the course enrollmentCount by 1
+    await Course.updateOne({ _id: courseId }, { $inc: { enrollmentCount: 1 } })
 
-    // step 6: increment user counter
-    await db().collection("users").updateOne({ _id: userOid }, { $inc: { totalCoursesEnrolled: 1 } })
+    // Step 6 — increment the user totalCoursesEnrolled by 1
+    await User.updateOne({ _id: userId }, { $inc: { totalCoursesEnrolled: 1 } })
 
-    res.status(201).json({ message: "enrolled!", id: result.insertedId })
-  } catch (err) { res.status(500).json({ error: err.message }) }
+    res.status(201).json(enrollment)
+
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
-// GET /api/enrollments — find (filter by userId, courseId, status)
-router.get("/", async (req, res) => {
+// ── GET /api/enrollments ──────────────────────────────────
+// Get all enrollments (with optional filters)
+router.get('/', async (req, res) => {
   try {
     const filter = {}
-    if (req.query.userId)   filter.userId   = new mongoose.Types.ObjectId(req.query.userId)
-    if (req.query.courseId) filter.courseId = new mongoose.Types.ObjectId(req.query.courseId)
-    if (req.query.status)   filter.status   = req.query.status
-    const enrollments = await db().collection("enrollments").find(filter).toArray()
+    if (req.query.userId) filter.userId = req.query.userId
+    if (req.query.courseId) filter.courseId = req.query.courseId
+    if (req.query.status) filter.status = req.query.status
+
+    const enrollments = await Enrollment.find(filter)
+      .populate('userId', 'firstName lastName email')
+      .populate('courseId', 'title category')
+
     res.json(enrollments)
-  } catch (err) { res.status(500).json({ error: err.message }) }
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
-// PATCH /api/enrollments/:id/progress — Phase 4: mark lesson complete
-router.patch("/:id/progress", async (req, res) => {
+// ── GET /api/enrollments/:id ──────────────────────────────
+// Get one enrollment by ID
+router.get('/:id', async (req, res) => {
   try {
-    const enrollOid = new mongoose.Types.ObjectId(req.params.id)
-    const lessonOid = new mongoose.Types.ObjectId(req.body.lessonId)
+    const enrollment = await Enrollment.findById(req.params.id)
+      .populate('userId', 'firstName lastName email')
+      .populate('courseId', 'title category')
 
-    // step 1: get enrollment
-    const enrollment = await db().collection("enrollments").findOne({ _id: enrollOid })
-    if (!enrollment) return res.status(404).json({ error: "not found" })
-
-    // step 2: add lesson to completed array
-    await db().collection("enrollments").updateOne({ _id: enrollOid }, { $push: { "progress.completedLessons": lessonOid } })
-
-    // step 3: recalculate percentage
-    const total      = await db().collection("lessons").countDocuments({ courseId: enrollment.courseId })
-    const refreshed  = await db().collection("enrollments").findOne({ _id: enrollOid })
-    const pct        = Math.round((refreshed.progress.completedLessons.length / total) * 100)
-    const update     = { $set: { "progress.percentage": pct, "progress.lastAccessedAt": new Date() } }
-
-    // step 4: if 100% mark as completed
-    if (pct >= 100) { update.$set.status = "completed"; update.$set.completedAt = new Date() }
-
-    await db().collection("enrollments").updateOne({ _id: enrollOid }, update)
-    res.json({ percentage: pct })
-  } catch (err) { res.status(500).json({ error: err.message }) }
+    if (!enrollment) return res.status(404).json({ error: 'Enrollment not found' })
+    res.json(enrollment)
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
-// PATCH /api/enrollments/:id — update status
-router.patch("/:id", async (req, res) => {
+// ── PATCH /api/enrollments/:id/progress ──────────────────
+// Business Logic: mark a lesson complete + recalculate percentage
+router.patch('/:id/progress', async (req, res) => {
   try {
-    const result = await db().collection("enrollments").updateOne(
-      { _id: new mongoose.Types.ObjectId(req.params.id) },
-      { $set: { status: req.body.status } }
+    const { lessonId } = req.body
+
+    // Add the lesson ID into the completedLessons array
+    await Enrollment.updateOne(
+      { _id: req.params.id },
+      { $push: { 'progress.completedLessons': lessonId } }
     )
-    res.json({ modified: result.modifiedCount })
-  } catch (err) { res.status(500).json({ error: err.message }) }
+
+    // Reload enrollment to get updated data
+    const enrollment = await Enrollment.findById(req.params.id)
+    if (!enrollment) return res.status(404).json({ error: 'Enrollment not found' })
+
+    // Count total lessons in the course
+    const totalLessons = await Lesson.countDocuments({ courseId: enrollment.courseId })
+
+    // Calculate the new percentage
+    const completed = enrollment.progress.completedLessons.length
+    const percentage = totalLessons > 0 ? Math.round((completed / totalLessons) * 100) : 0
+
+    // Build the update — if 100% mark as completed
+    const updateFields = { 'progress.percentage': percentage }
+    if (percentage === 100) {
+      updateFields.status = 'completed'
+      updateFields.completedAt = new Date()
+    }
+
+    const updated = await Enrollment.findByIdAndUpdate(
+      req.params.id,
+      { $set: updateFields },
+      { new: true }
+    )
+
+    res.json(updated)
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── DELETE /api/enrollments/:id ───────────────────────────
+// Cancel a single enrollment
+router.delete('/:id', async (req, res) => {
+  try {
+    const enrollment = await Enrollment.findByIdAndDelete(req.params.id)
+    if (!enrollment) return res.status(404).json({ error: 'Enrollment not found' })
+    res.json({ message: 'Enrollment deleted' })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
 module.exports = router

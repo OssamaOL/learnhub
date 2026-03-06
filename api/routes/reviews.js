@@ -1,57 +1,89 @@
-// routes/reviews.js
-const router   = require("express").Router()
-const mongoose = require("mongoose")
-const db       = () => mongoose.connection.db
+const express = require('express')
+const router = express.Router()
+const Review = require('../models/Review')
+const Enrollment = require('../models/Enrollment')
+const Course = require('../models/Course')
 
-// POST /api/reviews — Phase 4: leave a review (4 steps)
-router.post("/", async (req, res) => {
+// ── POST /api/reviews ─────────────────────────────────────
+// Business Logic: validate enrollment, no duplicate, recalculate average
+router.post('/', async (req, res) => {
   try {
-    const userOid   = new mongoose.Types.ObjectId(req.body.userId)
-    const courseOid = new mongoose.Types.ObjectId(req.body.courseId)
+    const { userId, courseId, rating, title, comment } = req.body
 
-    // step 1: user must be enrolled
-    const enrollment = await db().collection("enrollments").findOne({ userId: userOid, courseId: courseOid })
-    if (!enrollment) return res.status(403).json({ error: "you must be enrolled to review" })
+    // Check the user is actually enrolled in this course
+    const enrollment = await Enrollment.findOne({ userId, courseId })
+    if (!enrollment) {
+      return res.status(400).json({ error: 'You must be enrolled in this course to leave a review' })
+    }
 
-    // step 2: no duplicate review
-    const existing = await db().collection("reviews").findOne({ userId: userOid, courseId: courseOid })
-    if (existing) return res.status(409).json({ error: "you already reviewed this course" })
+    // Check they haven't already reviewed this course
+    const existing = await Review.findOne({ userId, courseId })
+    if (existing) {
+      return res.status(400).json({ error: 'You have already reviewed this course' })
+    }
 
-    // step 3: insert the review
-    await db().collection("reviews").insertOne({
-      userId: userOid, courseId: courseOid,
-      rating: parseInt(req.body.rating), title: req.body.title, comment: req.body.comment,
-      isVerified: enrollment.status === "completed",
-      helpfulCount: 0, createdAt: new Date(), updatedAt: null
-    })
+    // Create the review
+    const review = await Review.create({ userId, courseId, rating, title, comment })
 
-    // step 4: recalculate course average rating
-    const all     = await db().collection("reviews").find({ courseId: courseOid }).toArray()
-    const average = parseFloat((all.reduce((s, r) => s + r.rating, 0) / all.length).toFixed(1))
-    await db().collection("courses").updateOne({ _id: courseOid }, { $set: { "rating.average": average, "rating.count": all.length } })
+    // Recalculate the course average rating
+    const allReviews = await Review.find({ courseId })
+    const totalRating = allReviews.reduce((sum, r) => sum + r.rating, 0)
+    const newAverage = totalRating / allReviews.length
 
-    res.status(201).json({ message: "review added", newAverage: average })
-  } catch (err) { res.status(500).json({ error: err.message }) }
+    // Update the course with new average and count
+    await Course.updateOne(
+      { _id: courseId },
+      { $set: { 'rating.average': newAverage, 'rating.count': allReviews.length } }
+    )
+
+    res.status(201).json(review)
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
-// GET /api/reviews — find reviews
-router.get("/", async (req, res) => {
+// ── GET /api/reviews ──────────────────────────────────────
+// Get all reviews with optional filters
+router.get('/', async (req, res) => {
   try {
     const filter = {}
-    if (req.query.courseId) filter.courseId = new mongoose.Types.ObjectId(req.query.courseId)
-    if (req.query.userId)   filter.userId   = new mongoose.Types.ObjectId(req.query.userId)
-    const reviews = await db().collection("reviews").find(filter).sort({ createdAt: -1 }).toArray()
+    if (req.query.courseId) filter.courseId = req.query.courseId
+    if (req.query.userId) filter.userId = req.query.userId
+
+    const reviews = await Review.find(filter)
+      .populate('userId', 'firstName lastName')
+      .populate('courseId', 'title')
+      .sort({ createdAt: -1 })
+
     res.json(reviews)
-  } catch (err) { res.status(500).json({ error: err.message }) }
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
-// DELETE /api/reviews/:id — deleteOne
-router.delete("/:id", async (req, res) => {
+// ── GET /api/reviews/:id ──────────────────────────────────
+router.get('/:id', async (req, res) => {
   try {
-    const result = await db().collection("reviews").deleteOne({ _id: new mongoose.Types.ObjectId(req.params.id) })
-    if (result.deletedCount === 0) return res.status(404).json({ error: "not found" })
-    res.json({ message: "deleted" })
-  } catch (err) { res.status(500).json({ error: err.message }) }
+    const review = await Review.findById(req.params.id)
+      .populate('userId', 'firstName lastName')
+      .populate('courseId', 'title')
+
+    if (!review) return res.status(404).json({ error: 'Review not found' })
+    res.json(review)
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── DELETE /api/reviews/:id ───────────────────────────────
+router.delete('/:id', async (req, res) => {
+  try {
+    const review = await Review.findByIdAndDelete(req.params.id)
+    if (!review) return res.status(404).json({ error: 'Review not found' })
+    res.json({ message: 'Review deleted' })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
 module.exports = router

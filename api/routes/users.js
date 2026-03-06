@@ -1,86 +1,110 @@
-// routes/users.js
-const router = require("express").Router()
-const mongoose = require("mongoose")
-const db = () => mongoose.connection.db
+const express = require('express')
+const router = express.Router()
+const User = require('../models/User')
+const Enrollment = require('../models/Enrollment')
+const Review = require('../models/Review')
 
-// POST /api/users — insertOne
-router.post("/", async (req, res) => {
-  try {
-    const result = await db().collection("users").insertOne({
-      ...req.body, totalCoursesEnrolled: 0, createdAt: new Date(), lastLoginAt: new Date()
-    })
-    res.status(201).json({ id: result.insertedId })
-  } catch (err) { res.status(500).json({ error: err.message }) }
-})
-
-// GET /api/users — find all (filter by role or city)
-router.get("/", async (req, res) => {
+// ── GET /api/users ────────────────────────────────────────
+router.get('/', async (req, res) => {
   try {
     const filter = {}
     if (req.query.role) filter.role = req.query.role
-    if (req.query.city) filter["profile.city"] = req.query.city
-    const users = await db().collection("users").find(filter).toArray()
+    if (req.query.isActive) filter.isActive = req.query.isActive === 'true'
+
+    const users = await User.find(filter)
     res.json(users)
-  } catch (err) { res.status(500).json({ error: err.message }) }
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
-// GET /api/users/:id — findOne
-router.get("/:id", async (req, res) => {
+// ── GET /api/users/:id ────────────────────────────────────
+router.get('/:id', async (req, res) => {
   try {
-    const user = await db().collection("users").findOne({ _id: new mongoose.Types.ObjectId(req.params.id) })
-    if (!user) return res.status(404).json({ error: "not found" })
+    const user = await User.findById(req.params.id)
+    if (!user) return res.status(404).json({ error: 'User not found' })
     res.json(user)
-  } catch (err) { res.status(500).json({ error: err.message }) }
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
-// PATCH /api/users/:id — updateOne with $set $push $pull $inc
-// body example: { "action": "addSkill", "value": "Docker" }
-router.patch("/:id", async (req, res) => {
+// ── POST /api/users ───────────────────────────────────────
+router.post('/', async (req, res) => {
   try {
-    const oid = new mongoose.Types.ObjectId(req.params.id)
-    const { action, value } = req.body
-    let update = {}
-    if (action === "setCity")        update = { $set:  { "profile.city": value } }
-    if (action === "addSkill")       update = { $push: { skills: value } }
-    if (action === "removeSkill")    update = { $pull: { skills: value } }
-    if (action === "deactivate")     update = { $set:  { isActive: false } }
-    if (action === "incEnrollments") update = { $inc:  { totalCoursesEnrolled: 1 } }
-    const result = await db().collection("users").updateOne({ _id: oid }, update)
-    res.json({ modified: result.modifiedCount })
-  } catch (err) { res.status(500).json({ error: err.message }) }
+    const user = await User.create(req.body)
+    res.status(201).json(user)
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
-// PUT /api/users/:id/profile — upsert
-router.put("/:id/profile", async (req, res) => {
+// ── PUT /api/users/:id/profile ────────────────────────────
+// Upsert — update profile if user exists, create if not
+router.put('/:id/profile', async (req, res) => {
   try {
-    const oid = new mongoose.Types.ObjectId(req.params.id)
-    const result = await db().collection("users").updateOne(
-      { _id: oid },
+    const user = await User.findByIdAndUpdate(
+      req.params.id,
       { $set: { profile: req.body } },
-      { upsert: true }
+      { new: true, upsert: true }
     )
-    res.json({ message: "profile saved", result })
-  } catch (err) { res.status(500).json({ error: err.message }) }
+    res.json(user)
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
-// DELETE /api/users/:id — deleteOne
-router.delete("/:id", async (req, res) => {
+// ── PATCH /api/users/:id ──────────────────────────────────
+router.patch('/:id', async (req, res) => {
   try {
-    const result = await db().collection("users").deleteOne({ _id: new mongoose.Types.ObjectId(req.params.id) })
-    if (result.deletedCount === 0) return res.status(404).json({ error: "not found" })
-    res.json({ message: "deleted" })
-  } catch (err) { res.status(500).json({ error: err.message }) }
+    const user = await User.findByIdAndUpdate(
+      req.params.id,
+      { $set: req.body },
+      { new: true }
+    )
+    if (!user) return res.status(404).json({ error: 'User not found' })
+    res.json(user)
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
-// GET /api/users/:id/dashboard — Phase 4: user + enrollments + reviews
-router.get("/:id/dashboard", async (req, res) => {
+// ── GET /api/users/:id/dashboard ─────────────────────────
+// Business Logic: 3 queries combined into one response
+router.get('/:id/dashboard', async (req, res) => {
   try {
-    const oid = new mongoose.Types.ObjectId(req.params.id)
-    const user        = await db().collection("users").findOne({ _id: oid })
-    const enrollments = await db().collection("enrollments").find({ userId: oid, status: "active" }).toArray()
-    const reviews     = await db().collection("reviews").find({ userId: oid }).sort({ createdAt: -1 }).limit(3).toArray()
+    // Query 1 — get the user info
+    const user = await User.findById(req.params.id)
+    if (!user) return res.status(404).json({ error: 'User not found' })
+
+    // Query 2 — get all active enrollments with course details
+    const enrollments = await Enrollment.find({
+      userId: req.params.id,
+      status: 'active'
+    }).populate('courseId', 'title category difficulty price')
+
+    // Query 3 — get the 3 most recent reviews by this user
+    const reviews = await Review.find({ userId: req.params.id })
+      .sort({ createdAt: -1 })
+      .limit(3)
+      .populate('courseId', 'title')
+
+    // Return all 3 together
     res.json({ user, enrollments, reviews })
-  } catch (err) { res.status(500).json({ error: err.message }) }
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── DELETE /api/users/:id ─────────────────────────────────
+router.delete('/:id', async (req, res) => {
+  try {
+    const user = await User.findByIdAndDelete(req.params.id)
+    if (!user) return res.status(404).json({ error: 'User not found' })
+    res.json({ message: 'User deleted' })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
 module.exports = router

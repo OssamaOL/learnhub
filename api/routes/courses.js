@@ -1,75 +1,118 @@
-// routes/courses.js
-const router   = require("express").Router()
-const mongoose = require("mongoose")
-const db       = () => mongoose.connection.db
+const express = require('express')
+const router = express.Router()
+const Course = require('../models/Course')
+const Lesson = require('../models/Lesson')
+const Review = require('../models/Review')
+const Enrollment = require('../models/Enrollment')
 
-// POST /api/courses/bulk — insertMany
-router.post("/bulk", async (req, res) => {
+// ── GET /api/courses ──────────────────────────────────────
+// Get all courses with optional filters, sort, pagination
+router.get('/', async (req, res) => {
   try {
-    const result = await db().collection("courses").insertMany(req.body)
-    res.status(201).json({ inserted: result.insertedCount })
-  } catch (err) { res.status(500).json({ error: err.message }) }
-})
-
-// GET /api/courses — find with filters + sort + pagination
-// example: /api/courses?category=Web&sort=price&page=1
-router.get("/", async (req, res) => {
-  try {
-    const { category, difficulty, minPrice, maxPrice, sort = "enrollmentCount", page = 1, limit = 10 } = req.query
     const filter = {}
-    if (category)   filter.category   = category
-    if (difficulty) filter.difficulty = difficulty
-    if (minPrice || maxPrice) {
+    if (req.query.category) filter.category = req.query.category
+    if (req.query.difficulty) filter.difficulty = req.query.difficulty
+    if (req.query.isPublished) filter.isPublished = req.query.isPublished === 'true'
+    if (req.query.minPrice || req.query.maxPrice) {
       filter.price = {}
-      if (minPrice) filter.price.$gte = parseFloat(minPrice)
-      if (maxPrice) filter.price.$lte = parseFloat(maxPrice)
+      if (req.query.minPrice) filter.price.$gte = Number(req.query.minPrice)
+      if (req.query.maxPrice) filter.price.$lte = Number(req.query.maxPrice)
     }
-    const courses = await db().collection("courses")
-      .find(filter)
-      .sort({ [sort]: -1 })
-      .skip((parseInt(page) - 1) * parseInt(limit))
-      .limit(parseInt(limit))
-      .toArray()
+
+    const sort = {}
+    if (req.query.sortBy) sort[req.query.sortBy] = req.query.order === 'desc' ? -1 : 1
+
+    const page = Number(req.query.page) || 1
+    const limit = Number(req.query.limit) || 10
+    const skip = (page - 1) * limit
+
+    const courses = await Course.find(filter).sort(sort).skip(skip).limit(limit)
     res.json(courses)
-  } catch (err) { res.status(500).json({ error: err.message }) }
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
-// GET /api/courses/:id — findOne
-router.get("/:id", async (req, res) => {
+// ── GET /api/courses/:id ──────────────────────────────────
+router.get('/:id', async (req, res) => {
   try {
-    const course = await db().collection("courses").findOne({ _id: new mongoose.Types.ObjectId(req.params.id) })
-    if (!course) return res.status(404).json({ error: "not found" })
+    const course = await Course.findById(req.params.id)
+    if (!course) return res.status(404).json({ error: 'Course not found' })
     res.json(course)
-  } catch (err) { res.status(500).json({ error: err.message }) }
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
-// PATCH /api/courses/:id — updateOne $set $push $pull $inc
-// body example: { "action": "addTag", "value": "trending" }
-router.patch("/:id", async (req, res) => {
+// ── POST /api/courses ─────────────────────────────────────
+router.post('/', async (req, res) => {
   try {
-    const oid = new mongoose.Types.ObjectId(req.params.id)
-    const { action, value } = req.body
-    let update = {}
-    if (action === "publish")    update = { $set:  { isPublished: true } }
-    if (action === "setPrice")   update = { $set:  { price: value } }
-    if (action === "addTag")     update = { $push: { tags: value } }
-    if (action === "removeTag")  update = { $pull: { tags: value } }
-    if (action === "incCount")   update = { $inc:  { enrollmentCount: 1 } }
-    const result = await db().collection("courses").updateOne({ _id: oid }, update)
-    res.json({ modified: result.modifiedCount })
-  } catch (err) { res.status(500).json({ error: err.message }) }
+    const course = await Course.create(req.body)
+    res.status(201).json(course)
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
-// DELETE /api/courses/:id — cascade delete (Phase 4)
-router.delete("/:id", async (req, res) => {
+// ── POST /api/courses/bulk ────────────────────────────────
+router.post('/bulk', async (req, res) => {
   try {
-    const oid = new mongoose.Types.ObjectId(req.params.id)
-    await db().collection("courses").deleteOne({ _id: oid })
-    const l = await db().collection("lessons").deleteMany({ courseId: oid })
-    const r = await db().collection("reviews").deleteMany({ courseId: oid })
-    const e = await db().collection("enrollments").updateMany({ courseId: oid }, { $set: { status: "cancelled" } })
-    res.json({ lessonsDeleted: l.deletedCount, reviewsDeleted: r.deletedCount, enrollmentsCancelled: e.modifiedCount })
-  } catch (err) { res.status(500).json({ error: err.message }) }
+    const courses = await Course.insertMany(req.body)
+    res.status(201).json(courses)
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── PATCH /api/courses/:id ────────────────────────────────
+// Update a course — supports $set, $push, $pull, $inc
+router.patch('/:id', async (req, res) => {
+  try {
+    const { set, push, pull, inc } = req.body
+    const update = {}
+    if (set)  update.$set  = set
+    if (push) update.$push = push
+    if (pull) update.$pull = pull
+    if (inc)  update.$inc  = inc
+
+    const course = await Course.findByIdAndUpdate(req.params.id, update, { new: true })
+    if (!course) return res.status(404).json({ error: 'Course not found' })
+    res.json(course)
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ── DELETE /api/courses/:id ───────────────────────────────
+// Business Logic: cascade delete — removes everything linked to this course
+router.delete('/:id', async (req, res) => {
+  try {
+    const courseId = req.params.id
+
+    // Check the course exists first
+    const course = await Course.findById(courseId)
+    if (!course) return res.status(404).json({ error: 'Course not found' })
+
+    // 1. Delete the course itself
+    await Course.findByIdAndDelete(courseId)
+
+    // 2. Delete all lessons that belong to this course
+    await Lesson.deleteMany({ courseId })
+
+    // 3. Delete all reviews for this course
+    await Review.deleteMany({ courseId })
+
+    // 4. Don't delete enrollments — just mark them as cancelled
+    await Enrollment.updateMany({ courseId }, { $set: { status: 'cancelled' } })
+
+    res.json({
+      message: 'Course deleted',
+      deleted: { course: 1 },
+      cleaned: { lessons: 'all', reviews: 'all', enrollments: 'marked cancelled' }
+    })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
 module.exports = router
